@@ -836,6 +836,73 @@ pub(crate) fn land_range(at: usize, len: usize) {
     }
 }
 
+/// Since the last line: pages of the write watch's protections put back
+/// inaccessible ([`keep_ahead`]).
+static KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether what the write watch found at `at` (the first page of a block it
+/// protects), `old`, is memory it may guard: a page ahead is inaccessible
+/// and only looks like other memory.
+pub(crate) fn guardable(at: usize, old: u32) -> bool {
+    matches!(old, PAGE_READWRITE | PAGE_READONLY) || old == PAGE_NOACCESS && is_ahead_at(at)
+}
+
+fn is_ahead_at(at: usize) -> bool {
+    if ACTIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    SLOTS_.iter().any(|slot| {
+        slot.meets(at, at + 1) && {
+            let r = slot.read();
+            let s = &*r.state;
+            s.owner != 0 && s.index(at / PAGE).is_some_and(|i| s.is_ahead(i))
+        }
+    })
+}
+
+/// The write watch changed the protection of title memory `[at, at + len)`
+/// (a whole block, over pages ahead too): those pages are made inaccessible
+/// again, or their stale bytes would be read through the page the watch left
+/// readable, with no fault. Under the slots' shared lock: no page is landed
+/// meanwhile.
+pub(crate) fn keep_ahead(at: usize, len: usize) {
+    if len == 0 || ACTIVE.load(Ordering::Acquire) == 0 || INSIDE.get() != 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    for slot in &SLOTS_ {
+        if !slot.meets(at, end) || slot.ahead.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        // (No lock is waited for that the fetching thread, gone, may hold.)
+        if fetch::stuck() {
+            fetch::give_up(slot);
+            continue;
+        }
+        let r = slot.read();
+        let s = &*r.state;
+        if s.owner == 0 {
+            continue;
+        }
+        let range = s.indices(at, end);
+        let mut i = range.start;
+        while i < range.end {
+            if !s.is_ahead(i) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < range.end && s.is_ahead(j) {
+                j += 1;
+            }
+            if protect((s.first + i) * PAGE, (j - i) * PAGE, PAGE_NOACCESS) {
+                KEPT.fetch_add((j - i) as u64, Ordering::Relaxed);
+            }
+            i = j;
+        }
+    }
+}
+
 /// Lets slot `slot` go if copy `id` has it: its pages ahead are landed, but
 /// for those in title memory `[gone.0, gone.1)`, which is going away (they
 /// are only made read-write again).
@@ -1050,9 +1117,13 @@ pub(crate) fn tell() {
     let (left, faults, demanded) = (take(LEFT), take(FAULTS), take(DEMANDED));
     let (unfetched, fetches) = (take(NOT_FETCHED), COUNTS[FETCHES].swap(0, Ordering::Relaxed));
     let refused: Vec<f64> = fetch::REFUSED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let kept = KEPT.swap(0, Ordering::Relaxed) as f64 / frames;
     let ahead: usize = SLOTS_.iter().map(|s| s.ahead.load(Ordering::Relaxed)).sum();
     let card: usize = SLOTS_.iter().map(|s| s.card.load(Ordering::Relaxed)).sum();
     let mb = |bytes: f64| bytes / (1 << 20) as f64;
+    tracing::info!(
+        "lazy: pages the write watch's protection opened and we closed again: {kept:.1} per frame"
+    );
     tracing::info!(
         "lazy landing (VICTORY_LAZY_LAND=1): {} copies lazy, {:.1} MB a frame landed into them alone (not into title memory), \
          {:.1} MB ahead now; per frame {:.1} faults on pages ahead, {:.1} pages landed on demand; {} copies turned off since the start; \

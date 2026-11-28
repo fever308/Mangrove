@@ -5651,6 +5651,31 @@ mod lazy_tests {
         let _ = block;
     }
 
+    /// The write watch makes a whole block read-write or read-only, over the
+    /// pages a lazy copy holds ahead too: those are shut again (`keep_ahead`),
+    /// or the title would read their stale bytes with no fault.
+    #[test]
+    fn a_protection_over_pages_ahead_does_not_open_them() {
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+        let (shadow, block) = lazy_copy(10);
+        let title = shadow.start as usize;
+        assert_eq!(shadow.update(title, LEN), LEN);
+        shadow.take_dirty();
+        let mut now = held(&shadow).to_vec();
+        now[..PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x5A);
+        land(&shadow, &now, 0..1);
+        assert_eq!(ahead(&shadow), PIECE, "left behind");
+        let mut old = 0;
+        // SAFETY: the test's own memory; what the watch's unguard does.
+        unsafe { VirtualProtect(title as *const _, PIECE, PAGE_READWRITE, &mut old) };
+        crate::lazy::keep_ahead(title, PIECE);
+        let mut got = vec![0u8; PAGE];
+        // SAFETY: a faulting read here lands the page (the handler).
+        unsafe { std::ptr::copy_nonoverlapping(title as *const u8, got.as_mut_ptr(), PAGE) };
+        assert_eq!(got, now[..PAGE], "the card's bytes, by a fault");
+        let _ = block;
+    }
+
     /// What a lazy landing leaves behind is told as written to what else
     /// reads the memory by the write journal (textures, descriptors: here a
     /// tracker), though nothing wrote the memory; reading it then gets the
